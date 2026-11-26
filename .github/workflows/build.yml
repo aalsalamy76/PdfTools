@@ -58,11 +58,20 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Installer le SDK Android
-        uses: android-actions/setup-android@v3
-
+      # Le SDK Android est déjà installé sur les machines GitHub : on ajoute seulement Android 34.
       - name: Installer Android 34 et les outils
-        run: sdkmanager --install "platforms;android-34" "build-tools;34.0.0" "platform-tools" > /dev/null
+        run: |
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          SDKM=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$SDKM" ]; then
+            echo "::warning::sdkmanager introuvable : Gradle téléchargera lui-même ce qui manque."
+            exit 0
+          fi
+          echo "sdkmanager : $SDKM"
+          (yes | "$SDKM" --licenses > /dev/null) || true
+          "$SDKM" "platforms;android-34" "build-tools;34.0.0" "platform-tools" > /dev/null \
+            || echo "::warning::Installation partielle du SDK : Gradle complétera si besoin."
 
       - name: Préparer Gradle (avec cache)
         uses: gradle/actions/setup-gradle@v4
