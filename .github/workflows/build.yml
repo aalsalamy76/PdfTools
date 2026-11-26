@@ -1,0 +1,161 @@
+# PDFBOX AI — construction automatique de l'APK sur GitHub (sans ordinateur)
+# Emplacement dans le dépôt : .github/workflows/build.yml
+# Se lance à chaque envoi d'un .zip ou de ce fichier, ou à la main (Actions > Run workflow).
+name: Build APK (PDFBOX AI)
+
+on:
+  push:
+    paths:
+      - '*.zip'
+      - '**/*.zip'
+      - '.github/workflows/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Un nouvel envoi annule la construction précédente encore en cours.
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Construire l'APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v4
+
+      - name: Décompresser le projet
+        run: |
+          shopt -s nullglob
+          zips=( *.zip )
+          if [ ${#zips[@]} -eq 0 ]; then
+            echo "::error::Aucun fichier .zip à la racine du dépôt. Envoyez PdfTools.zip."
+            exit 1
+          fi
+          for z in "${zips[@]}"; do
+            echo "Décompression de $z"
+            unzip -q -o "$z"
+          done
+          GW=$(find . -maxdepth 3 -name gradlew -not -path "./.git/*" | head -n 1)
+          if [ -z "$GW" ]; then
+            echo "::error::gradlew introuvable : le zip doit contenir le dossier PdfTools/ (ne pas décompresser avant l'envoi)."
+            exit 1
+          fi
+          DIR=$(dirname "$GW")
+          VERSION=$(grep -oP 'versionName\s*=\s*"\K[^"]+' "$DIR/app/build.gradle.kts" || echo "dev")
+          echo "DIR=$DIR" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Projet : $DIR — version $VERSION"
+
+      - name: Installer Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Installer le SDK Android
+        uses: android-actions/setup-android@v3
+
+      - name: Installer Android 34 et les outils
+        run: sdkmanager --install "platforms;android-34" "build-tools;34.0.0" "platform-tools" > /dev/null
+
+      - name: Préparer Gradle (avec cache)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Compiler l'APK (tests unitaires inclus)
+        working-directory: ${{ env.DIR }}
+        run: |
+          chmod +x gradlew
+          if [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            echo "gradle-wrapper.jar absent : régénération"
+            gradle wrapper --gradle-version 8.7
+          fi
+          set +e
+          ./gradlew assembleDebug --stacktrace --console=plain --no-daemon 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -ne 0 ]; then
+            {
+              echo "## ❌ La compilation a échoué"
+              echo
+              echo "Faites une capture de ces lignes et envoyez-la :"
+              echo
+              echo '```'
+              grep -E "^e: |error:|What went wrong|Could not resolve|Execution failed" build.log | head -n 60
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            grep -E "^e: " build.log | head -n 40 | while IFS= read -r line; do echo "::error::$line"; done
+          fi
+          exit "$status"
+
+      - name: Préparer l'APK et le résumé
+        working-directory: ${{ env.DIR }}
+        run: |
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          if [ ! -f "$APK" ]; then echo "::error::APK introuvable après la compilation"; exit 1; fi
+          NAME="PDFBOX-AI-v${VERSION}-build${GITHUB_RUN_NUMBER}.apk"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp "$APK" "$GITHUB_WORKSPACE/out/$NAME"
+          echo "APK_NAME=$NAME" >> "$GITHUB_ENV"
+          SIZE=$(du -h "$APK" | cut -f1)
+          TESTS=0; FAILS=0
+          for f in app/build/test-results/testDebugUnitTest/*.xml; do
+            [ -f "$f" ] || continue
+            t=$(grep -oP '<testsuite[^>]*\btests="\K[0-9]+' "$f" | head -n 1); TESTS=$((TESTS + ${t:-0}))
+            x=$(grep -oP '<testsuite[^>]*\bfailures="\K[0-9]+' "$f" | head -n 1); FAILS=$((FAILS + ${x:-0}))
+          done
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt 2>/dev/null | tail -n 1 || true)
+          {
+            echo "## ✅ APK prêt : $NAME ($SIZE)"
+            echo
+            echo "- Tests unitaires : $TESTS exécutés, $FAILS en échec"
+            if [ -n "$AAPT" ]; then
+              "$AAPT" dump badging "$APK" | grep -E "^package:|^sdkVersion|^targetSdkVersion|^application-label:" | sed 's/^/- /' || true
+            fi
+            echo
+            echo "Téléchargez l'APK dans **Releases** (ou dans **Artifacts** en bas de cette page)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Joindre l'APK (Artifacts)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APK_NAME }}
+          path: out/${{ env.APK_NAME }}
+          retention-days: 30
+
+      - name: Joindre le journal et les rapports de tests
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rapports-build-${{ github.run_number }}
+          path: |
+            ${{ env.DIR }}/build.log
+            ${{ env.DIR }}/app/build/reports/tests/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Publier dans Releases
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: PDFBOX AI ${{ env.VERSION }} — APK ${{ github.run_number }}
+          files: out/${{ env.APK_NAME }}
+          make_latest: true
+          body: |
+            **PDFBOX AI ${{ env.VERSION }}** — construction n° ${{ github.run_number }}
+
+            Installation : téléchargez le fichier .apk ci-dessous sur le téléphone, ouvrez-le,
+            autorisez « Installer des applications inconnues » pour le navigateur, puis Installer.
+            Depuis PDFBox v2 : installation par-dessus (réglages conservés).
+            Depuis la toute première version « PDF Tools » : désinstallez-la d'abord.
+
+            APK de test (signature debug) — non destiné au Play Store.
